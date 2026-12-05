@@ -6,10 +6,9 @@
 #SBATCH --chdir=../src/
 #SBATCH -o ../outputs/slurm_logs/pipeline_seed_%j.out
 #SBATCH --account=def-yassine
-#SBATCH --gpus-per-node=h100:1
+#SBATCH --gpus-per-node=h100:0
 
 source ../scripts/env.sh
-
 
 quantevolver validate-seeds /scratch/omidreza/assay-alpha/src/third-party/QuantEvolver/examples/seed_candidates.yaml \
   -o /scratch/omidreza/assay-alpha/outputs/runs/seed_evaluations.yaml
