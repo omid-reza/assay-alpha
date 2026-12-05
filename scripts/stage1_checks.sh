@@ -2,7 +2,7 @@
 #SBATCH -J stage1-checks
 #SBATCH --account=def-yassine
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=8G
+#SBATCH --mem=8GB
 #SBATCH -t 0-00:30:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage1_checks_%j.out
@@ -39,7 +39,7 @@ quantevolver rft-eval-expr "neg($F)" --symbol ASSET $OPTS
 
 echo "== C: three noise seeds =="
 for s in 1 2 3; do
-  python scripts/make_toy_data.py $s NOISE$s
+  python src/make_toy_data.py $s NOISE$s
   quantevolver rft-eval-expr "$F" --symbol NOISE$s $OPTS
 done
 } 2>&1 | tee $R/stage1_report.txt
