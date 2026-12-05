@@ -6,7 +6,6 @@
 #SBATCH --chdir=../src/
 #SBATCH -o ../outputs/slurm_logs/pipeline_seed_%j.out
 #SBATCH --account=def-yassine
-#SBATCH --gpus-per-node=h100:0
 
 source ../scripts/env.sh
 
