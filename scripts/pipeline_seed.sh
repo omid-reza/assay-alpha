@@ -11,7 +11,7 @@
 source ../scripts/env.sh
 
 
-quantevolver /scratch/omidreza/assay-alpha/src/third-party/QuantEvolver/examples/seed_candidates.yaml \
+quantevolver validate-seeds /scratch/omidreza/assay-alpha/src/third-party/QuantEvolver/examples/seed_candidates.yaml \
   -o /scratch/omidreza/assay-alpha/outputs/runs/seed_evaluations.yaml
 
 quantevolver build-task-bank /scratch/omidreza/assay-alpha/outputs/runs/seed_evaluations.yaml \
