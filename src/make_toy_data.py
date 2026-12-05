@@ -21,7 +21,8 @@ df = pd.DataFrame({
     "volume": rng.integers(100, 1000, len(idx)).astype(float),
 }, index=idx)
 
-out = Path("/scratch/omidreza/assay-alpha/data").mkdir(exist_ok=True)
-out.parent.mkdir(exist_ok=True)
+data_dir = Path("/scratch/omidreza/assay-alpha/data")
+data_dir.mkdir(parents=True, exist_ok=True)
+out = data_dir / f"{symbol}_1m.parquet"
 df.to_parquet(out)
 print(f"wrote {out}", df.shape, df.index.min(), df.index.max())
