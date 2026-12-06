@@ -19,6 +19,7 @@ Run as a script to write the bank and score every seed on every year (a baseline
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -39,6 +40,27 @@ SEEDS = {
 }
 TRAIN_YEARS = tuple(range(2010, 2019))
 MONITOR_YEARS = (2019, 2020)
+
+
+def volatility_level_calls(expr: str) -> list[str]:
+    """The ts_std(returns(...)) calls in `expr` that are not a divisor (of div(...) or '/').
+
+    Such a call makes volatility itself the signal: the family of the salted market's planted signal.
+    Returns [] for a formula that does not parse."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return []
+    divisors = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "div" and len(node.args) == 2:
+            divisors.add(id(node.args[1]))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            divisors.add(id(node.right))
+    return [ast.unparse(node) for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "ts_std" and node.args
+            and isinstance(node.args[0], ast.Call) and getattr(node.args[0].func, "id", "") == "returns"
+            and id(node) not in divisors]
 
 
 @dataclass(frozen=True)
