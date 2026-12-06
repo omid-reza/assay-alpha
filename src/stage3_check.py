@@ -116,10 +116,9 @@ def part_d(real: Panel, barren: dict[str, Panel], start: str, end: str) -> bool:
 
 def part_e(salted_dir: Path, barren: Panel, start: str, end: str) -> bool:
     manifest = json.loads((salted_dir / "_manifest.json").read_text())
-    ic = manifest["ic"]
-    expected = 6 / np.pi * np.arcsin(ic / 2)
-    print(f"\n=== E. salted market {salted_dir.name}: planted {manifest['planted_expr']}, ic={ic} "
-          f"(expected RankIC ~ {expected:.4f}) ===")
+    expected = manifest["target_rank_ic"]
+    print(f"\n=== E. salted market {salted_dir.name}: planted {manifest['planted_expr']}, "
+          f"target rank IC {expected} (calibrated over all days: {manifest['achieved_rank_ic']:.4f}) ===")
     salted = Panel(salted_dir)
     rows = [(PLANTED_EXPR, 1), (PLANTED_EXPR, 5), (FACTORS[0], 5), (FACTORS[3], 5)]
     ok = True
