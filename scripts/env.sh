@@ -219,3 +219,4 @@ if [ "$DO_CREATE" -eq 1 ]; then
 fi
 
 activate_env
+PYTHONUNBUFFERED=1
