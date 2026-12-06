@@ -4,7 +4,7 @@ ENV_FILE="${ENV_FILE:-../.env}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 load_modules() {
-    module load StdEnv/2023 gcc arrow/18.1.0 python/3.11.5 opencv rust
+    module load StdEnv/2023 gcc arrow/22.0.0 python/3.11.5 opencv rust
     module load r-bundle-bioconductor/3.21
     module load Jinja2/3.1.2 igraph/2.2.0 pillow/12.1.0
     module load cuda/12.2 cudnn/8.9.5.29 tensorrt/8.6.1.6
