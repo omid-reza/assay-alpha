@@ -6,7 +6,8 @@
                               role "train" (burned window only; any other date range is refused and
                               stops the run, because it would be a bug)
 
-Scoring runs in a pool of spawned worker processes. Each worker owns a Ledger (its own log file
+Scoring runs in a pool of spawned worker processes. Each worker owns a Ledger that scores with
+WindowEvaluator (identical results to xs_eval.evaluate; each window is prepared once per worker), its own log file
 <run_id>-w<pid>.jsonl in the ledger log folder) and a Panel of the chosen market (real, salted or
 barren). Every ledger entry is tagged "<market>|<task_id>" so the logs say which market was scored.
 Results are cached by (formula, window): a formula repeated within or across groups is evaluated and
@@ -23,6 +24,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from assay.eval.window_eval import WindowEvaluator
 from assay.eval.xs_eval import Panel
 from assay.ledger import Ledger
 from assay.miner.prompts import check
@@ -32,7 +34,8 @@ _WORKER: dict = {}
 
 def _init_worker(ledger_yaml: str, market_dir: str | None, run_id: str) -> None:
     panel = Panel(market_dir) if market_dir else None
-    _WORKER["ledger"] = Ledger.from_yaml(ledger_yaml, run_id=f"{run_id}-w{os.getpid()}", panel=panel)
+    _WORKER["ledger"] = Ledger.from_yaml(ledger_yaml, run_id=f"{run_id}-w{os.getpid()}", panel=panel,
+                                         evaluator=WindowEvaluator())   # same results, each window prepared once
 
 
 def _score_one(job: tuple[str, str, str, str]) -> dict:

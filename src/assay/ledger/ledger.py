@@ -72,6 +72,7 @@ class Ledger:
         log_path: Path,
         run_id: str,
         allow_final: bool = False,
+        evaluator=None,
     ):
         self.windows = dict(sorted(windows.items(), key=lambda kv: kv[1].start))
         self._validate_windows()
@@ -82,13 +83,14 @@ class Ledger:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id
         self.allow_final = allow_final
+        self.evaluator = evaluator or evaluate   # same signature/result as xs_eval.evaluate (e.g. WindowEvaluator)
         self._seq = 0
         self._trials: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------ construction
     @classmethod
     def from_yaml(cls, path: str | Path, run_id: str | None = None, allow_final: bool = False,
-                  panel: Panel | None = None) -> "Ledger":
+                  panel: Panel | None = None, evaluator=None) -> "Ledger":
         cfg = yaml.safe_load(Path(path).read_text())
         windows = {
             name: Window(name, pd.Timestamp(w["start"]), pd.Timestamp(w["end"]))
@@ -97,7 +99,7 @@ class Ledger:
         run_id = run_id or time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         log_path = Path(cfg["log_dir"]) / f"{run_id}.jsonl"
         return cls(windows, panel or Panel(cfg["data_dir"]), cfg.get("universe", "csi300"),
-                   cfg.get("eval", {}), log_path, run_id, allow_final)
+                   cfg.get("eval", {}), log_path, run_id, allow_final, evaluator)
 
     def _validate_windows(self) -> None:
         missing = {"burned", "gate", "final"} - set(self.windows)
@@ -164,7 +166,7 @@ class Ledger:
             self._log({**entry, "status": "refused", "error": str(e)})
             raise
 
-        result = evaluate(expr, cfg, self.panel)
+        result = self.evaluator(expr, cfg, self.panel)
         for w in entry["windows"]:
             self._trials[(role, w)] = self._trials.get((role, w), 0) + 1
         s = result.summary

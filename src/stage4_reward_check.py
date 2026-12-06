@@ -70,10 +70,11 @@ def main():
                 scored[(i, y)] = d
         wall, n_eval = time.time() - t0, rb.counts["evaluated"] - n0
         per_eval = [v["seconds"] for v in rb.cache.values()]
-        print(f"  {n_eval} distinct evaluations in {wall:.1f}s = {n_eval / max(wall, 1e-9):.1f} per second "
-              f"(one evaluation takes {np.mean(per_eval):.2f}s on average, max {np.max(per_eval):.1f}s)")
+        print(f"  {n_eval} distinct evaluations in {wall:.1f}s = {n_eval / max(wall, 1e-9):.1f} per second")
+        print(f"  one evaluation: median {np.median(per_eval):.2f}s, mean {np.mean(per_eval):.2f}s, "
+              f"max {np.max(per_eval):.1f}s (the slow ones include preparing a window, once per worker)")
         print(f"  a GRPO step of 8 prompts x 16 formulas would need about "
-              f"{128 * np.mean(per_eval) / args.workers:.1f}s of scoring with {args.workers} workers (before caching)")
+              f"{128 * np.median(per_eval) / args.workers:.1f}s of scoring with {args.workers} workers (before caching)")
 
         print("\n== 2. signal inside groups of 16 (each group scored on each window) ==")
         groups = defaultdict(list)
