@@ -173,6 +173,12 @@ create_env() {
 
     touch "$ENV_DIR/.build_complete"
 
+
+
+    pip install peft accelerate -c configs/pins.txt
+    python -c "import peft, accelerate, pyarrow; print(peft.__version__, accelerate.__version__, pyarrow.__version__)"
+    pip freeze | grep -iE "^(peft|accelerate)==" >> configs/pins.txt    # record the exact versions
+
     echo "==> Environment created successfully at $ENV_DIR"
 }
 
