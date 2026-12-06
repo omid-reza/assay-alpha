@@ -9,7 +9,10 @@ exactly what it means inside QuantEvolver. The cross-sectional scoring is ours, 
   * never read data after ``cfg.end`` (windows cannot leak into each other).
 
 With ``universe=None, lag=0, warmup_bars=96`` this reproduces QuantEvolver's
-``evaluate_cross_sectional_expr`` exactly; ``scripts/stage2_parity.py`` checks that.
+``evaluate_cross_sectional_expr`` (to floating-point rounding); ``stage2_parity.py`` checks that.
+
+Two engines compute the factor values: ``engine="fast"`` (default, assay.eval.fast_dsl, vectorized) and
+``engine="reference"`` (QuantEvolver's per-bar evaluator). They give the same numbers; stage3 checks that.
 
 Scoring at day t (one row of the daily series):
   factor f_i(t)      computed from bars up to and including day t
@@ -23,6 +26,7 @@ Note: with horizon > 1 the daily targets overlap, so consecutive rank_ic values 
 from __future__ import annotations
 
 import time
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -30,6 +34,10 @@ import numpy as np
 import pandas as pd
 from quant_evolver.dsl.compiler import compile_expr
 from quant_evolver.dsl.evaluator import evaluate_expr_series
+
+from assay.eval.fast_dsl import evaluate_expr_series_fast
+
+ENGINES = {"fast": evaluate_expr_series_fast, "reference": evaluate_expr_series}
 
 OHLCV = ["open", "high", "low", "close", "volume"]
 SUFFIX = "_1d.parquet"
@@ -48,6 +56,7 @@ class XSConfig:
     min_symbols: int = 30         # skip days with fewer valid stocks
     min_times: int = 20           # minimum valid days for a valid result
     ls_frac: float = 0.2          # long-short quantile
+    engine: str = "fast"          # "fast" (vectorized) or "reference" (QuantEvolver, per bar)
 
 
 @dataclass
@@ -104,13 +113,24 @@ class Panel:
         return mask
 
 
-def _spearman(x: pd.Series, y: pd.Series) -> float:
-    """Same as QuantEvolver's _spearman_corr: Pearson correlation of average ranks."""
-    xr = x.rank(method="average")
-    yr = y.rank(method="average")
-    if float(xr.std(ddof=0)) <= 1e-12 or float(yr.std(ddof=0)) <= 1e-12:
-        return float("nan")
-    return float(xr.corr(yr))
+def _row_spearman(F: np.ndarray, R: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per row (day): Spearman correlation over the stocks where both F and R are present.
+
+    Same rule as QuantEvolver's _spearman_corr: Pearson correlation of average ranks, NaN when either
+    side is constant. Returns (rank_ic, n_valid)."""
+    valid = ~np.isnan(F) & ~np.isnan(R)
+    n = valid.sum(axis=1)
+    fr = pd.DataFrame(np.where(valid, F, np.nan)).rank(axis=1, method="average").to_numpy()
+    rr = pd.DataFrame(np.where(valid, R, np.nan)).rank(axis=1, method="average").to_numpy()
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dx = fr - np.nanmean(fr, axis=1, keepdims=True)
+        dy = rr - np.nanmean(rr, axis=1, keepdims=True)
+        sxx, syy = np.nansum(dx * dx, axis=1), np.nansum(dy * dy, axis=1)
+        ric = np.nansum(dx * dy, axis=1) / np.sqrt(sxx * syy)
+        flat = (np.sqrt(sxx / np.maximum(n, 1)) <= 1e-12) | (np.sqrt(syy / np.maximum(n, 1)) <= 1e-12)
+    ric = np.where(flat | (n < 2), np.nan, ric)
+    return ric, n
 
 
 def _invalid(expr: str, error: str, t0: float) -> XSResult:
@@ -142,7 +162,7 @@ def evaluate(expr: str, cfg: XSConfig, panel: Panel) -> XSResult:
             b = b.replace([np.inf, -np.inf], np.nan).dropna()
             if b.empty:
                 continue
-            f = evaluate_expr_series(expr, b, warmup_bars=cfg.warmup_bars)
+            f = ENGINES[cfg.engine](expr, b, warmup_bars=cfg.warmup_bars)
             f = f[f.index >= start]
             c = b["close"]
             r = c.shift(-(cfg.horizon + cfg.lag)) / c.shift(-cfg.lag) - 1.0
@@ -166,21 +186,16 @@ def evaluate(expr: str, cfg: XSConfig, panel: Panel) -> XSResult:
         F = F.where(panel.member_mask(cfg.universe, F.index, cols))
 
     rows = []
-    Fv, Rv = F.to_numpy(), R.to_numpy()
-    for i, ts in enumerate(F.index):
-        x, y = Fv[i], Rv[i]
-        ok = ~np.isnan(x) & ~np.isnan(y)
-        n = int(ok.sum())
-        if n < cfg.min_symbols:
-            continue
-        xs, ys = x[ok], y[ok]
-        ric = _spearman(pd.Series(xs), pd.Series(ys))
-        if not np.isfinite(ric):
-            continue
+    Fv, Rv = F.to_numpy(dtype=float), R.to_numpy(dtype=float)
+    ric_all, n_all = _row_spearman(Fv, Rv)
+    for i in np.flatnonzero((n_all >= cfg.min_symbols) & np.isfinite(ric_all)):
+        ok = ~np.isnan(Fv[i]) & ~np.isnan(Rv[i])
+        xs, ys = Fv[i, ok], Rv[i, ok]
+        n = int(n_all[i])
         q = max(1, int(n * cfg.ls_frac))
         order = np.argsort(xs, kind="quicksort")
         ls = float(ys[order[-q:]].mean() - ys[order[:q]].mean())
-        rows.append((ts, ric, ls, n))
+        rows.append((F.index[i], float(ric_all[i]), ls, n))
 
     daily = pd.DataFrame(rows, columns=["date", "rank_ic", "ls", "n"]).set_index("date")
     if len(daily) < cfg.min_times:
