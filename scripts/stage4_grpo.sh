@@ -4,7 +4,7 @@
 #SBATCH --gpus-per-node=h100:1       # use the same GPU line as scripts/stage4_env.sh if yours differs
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64GB
-#SBATCH -t 0-02:00:00
+#SBATCH -t 0-02:50:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage4g_%j.out
 
@@ -16,7 +16,7 @@ MODEL=${1:-Qwen/Qwen3-1.7B}
 STEPS=${2:-40}
 
 cd /scratch/omidreza/assay-alpha
-source scripts/env.sh
+source scripts/env.sh --create
 export PYTHONPATH=/scratch/omidreza/assay-alpha/src:$PYTHONPATH
 export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
