@@ -1,65 +1,125 @@
-"""Stage 4 smoke test (v2): QuantEvolver's own prompts on an open model loaded with transformers.
+"""Stage 4 smoke test (v3): how often do open models write valid DSL formulas?
 
-The prompt explains the DSL's type rules with examples and asks for the answer inside <expr></expr>
-tags, exactly as QuantEvolver's training does. We try both prompt modes it uses:
-  seeded_ocd  "improve this seed formula"
-  ocd         "design a formula from scratch"
-and report how many samples are valid DSL. The second call per mode is timed after warm-up.
+For each model, prompt mode (seeded / from scratch) and prompt variant (QuantEvolver's prompt as is /
+with our extra type rules), we sample formulas in groups of 16 (one GRPO group) under the training
+same sampling settings as v2 (temperature 0.8, top_p 0.95) and report:
+  valid     share of formulas that pass the DSL check
+  distinct  number of different formulas (low = the model repeats itself)
+  mixed     groups that hold both valid and invalid formulas. GRPO learns from differences inside
+            a group, so a group where every formula is invalid (all get reward -1) teaches nothing.
+  errors    why the invalid ones failed
+Every sample is saved to a JSONL file (valid ones can later serve as warm-up training data).
+
+Usage: python src/stage4_hf_test.py Qwen/Qwen3-1.7B Qwen/Qwen3-8B Qwen/Qwen3-14B
 """
-import sys
+import argparse
+import gc
+import json
 import time
+from collections import Counter
+from pathlib import Path
 
 import torch
-from quant_evolver.dsl.compiler import compile_expr, extract_expr
-from quant_evolver.rft.prompts import build_rft_messages
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-CTX = dict(bar_minutes=1440, reward_kind="cross_sectional_rankic", horizon_bars=5)
+from assay.miner.prompts import build_messages, check
+
+SEEDS = [  # valid seeds; none of them is the signal planted in the salted market
+    "neg(ts_mean(returns(20)))",
+    "div(ts_mean(returns(60)), ts_std(returns(60)))",
+    "neg(corr(close(20), volume(20)))",
+    "zscore(last(volume(5)), volume(60))",
+]
 
 
-def sample(model, tokenizer, messages, group):
+def generate(model, tokenizer, messages, n, args):
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                          enable_thinking=False)
     inputs = tokenizer([text], return_tensors="pt").to("cuda")
-    t0 = time.time()
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=96, do_sample=True, temperature=0.8, top_p=0.95,
-                             num_return_sequences=group, pad_token_id=tokenizer.eos_token_id)
-    texts = tokenizer.batch_decode(out[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)
-    return texts, time.time() - t0, inputs.input_ids.shape[1]
+        out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=True,
+                             temperature=args.temperature, top_p=args.top_p,
+                             num_return_sequences=n, pad_token_id=tokenizer.eos_token_id)
+    return tokenizer.batch_decode(out[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)
 
 
-def report(label, texts, seconds, prompt_tokens):
-    valid = 0
-    print(f"\n--- {label}: {len(texts)} samples in {seconds:.1f}s (prompt {prompt_tokens} tokens) ---")
-    for i, t in enumerate(texts):
-        expr = extract_expr(t)
-        try:
-            compile_expr(expr, warmup_param=252)
-            ok = bool(expr)
-        except Exception:
-            ok = False
-        valid += ok
-        print(f"[{i:2d}] {'VALID  ' if ok else 'invalid'} {expr if expr else repr(t.strip()[:90])}")
-    print(f"valid: {valid}/{len(texts)}")
+def run_config(model, tokenizer, mode, hints, args, sink, model_name):
+    """Sample args.groups groups of args.group formulas; return one summary row."""
+    rows, mixed, seconds = [], 0, 0.0
+    for g in range(args.groups):
+        seed = SEEDS[g % len(SEEDS)] if mode == "seeded_ocd" else None
+        messages = build_messages(mode, seed_expr=seed, hints=hints)
+        t0 = time.time()
+        texts = generate(model, tokenizer, messages, args.group, args)
+        seconds += time.time() - t0
+        group_rows = []
+        for t in texts:
+            expr, kind, msg = check(t)
+            group_rows.append(dict(model=model_name, mode=mode, hints=hints, group=g, seed=seed,
+                                   expr=expr, kind=kind, error=msg, raw=t))
+        n_ok = sum(r["kind"] == "ok" for r in group_rows)
+        mixed += 0 < n_ok < len(group_rows)
+        rows += group_rows
+    for r in rows:
+        sink.write(json.dumps(r) + "\n")
+
+    kinds = Counter(r["kind"] for r in rows)
+    valid = [r["expr"] for r in rows if r["kind"] == "ok"]
+    label = f"{mode:10s} hints={'on ' if hints else 'off'}"
+    print(f"\n--- {model_name} | {label} | {len(rows)} samples, {seconds / args.groups:.1f}s per group ---")
+    print(f"valid {len(valid)}/{len(rows)} | distinct {len({r['expr'] or r['raw'] for r in rows})} | "
+          f"mixed groups {mixed}/{args.groups}")
+    print("errors: " + ", ".join(f"{k} {v}" for k, v in kinds.most_common() if k != "ok"))
+    for e, c in Counter(valid).most_common(5):
+        print(f"  VALID   x{c:<2d} {e}")
+    for r in [r for r in rows if r["kind"] != "ok"][:3]:
+        shown = r["expr"] or repr(r["raw"].strip()[:80])
+        print(f"  invalid [{r['kind']}] {shown}\n          -> {r['error'][:110]}")
+    return dict(model=model_name, config=label, valid=len(valid), n=len(rows),
+                distinct=len({r["expr"] or r["raw"] for r in rows}), mixed=mixed,
+                sec_per_group=seconds / args.groups)
 
 
-def main(model_name: str, group: int = 16) -> None:
-    t0 = time.time()
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16).to("cuda").eval()
-    print(f"loaded {model_name}: {sum(p.numel() for p in model.parameters()) / 1e9:.2f}B params "
-          f"in {time.time() - t0:.0f}s")
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("models", nargs="+")
+    ap.add_argument("--groups", type=int, default=4, help="groups per configuration")
+    ap.add_argument("--group", type=int, default=16, help="formulas per group (GRPO group size)")
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--max-new-tokens", type=int, default=96)
+    ap.add_argument("--out", default="outputs/runs/stage4_samples.jsonl")
+    args = ap.parse_args()
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
 
-    prompts = {
-        "seeded (improve neg(ts_mean(returns(20))))":
-            build_rft_messages("seeded_ocd", seed_expr="neg(ts_mean(returns(20)))", **CTX),
-        "from scratch": build_rft_messages("ocd", **CTX),
-    }
-    sample(model, tokenizer, prompts["from scratch"], 2)          # warm-up (CUDA kernels)
-    for label, messages in prompts.items():
-        report(label, *sample(model, tokenizer, messages, group))
+    summary = []
+    with open(args.out, "w") as sink:
+        for name in args.models:
+            t0 = time.time()
+            try:  # same loading as v2; a model missing from the cache is skipped, not fatal
+                tokenizer = AutoTokenizer.from_pretrained(name)
+                model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16).to("cuda").eval()
+            except Exception as exc:
+                print(f"\n===== SKIP {name}: {type(exc).__name__}: {str(exc)[:200]} =====")
+                continue
+            print(f"\n===== {name}: {sum(p.numel() for p in model.parameters()) / 1e9:.2f}B params, "
+                  f"loaded in {time.time() - t0:.0f}s, revision {getattr(model.config, '_commit_hash', None)}, "
+                  f"GPU memory {torch.cuda.memory_allocated() / 2**30:.1f} GiB =====")
+            generate(model, tokenizer, build_messages("ocd"), 2, args)  # warm-up
+            for mode in ("seeded_ocd", "ocd"):
+                for hints in (False, True):
+                    summary.append(run_config(model, tokenizer, mode, hints, args, sink, name))
+            del model
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    print("\n===== SUMMARY =====")
+    print(f"{'model':18s} {'config':26s} {'valid':>9s} {'distinct':>9s} {'mixed':>6s} {'s/group':>8s}")
+    for s in summary:
+        print(f"{s['model']:18s} {s['config']:26s} {s['valid']:>4d}/{s['n']:<4d} {s['distinct']:>9d} "
+              f"{s['mixed']:>3d}/{args.groups:<2d} {s['sec_per_group']:>8.1f}")
+    print(f"samples saved to {args.out}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "Qwen/Qwen3-1.7B")
+    main()
