@@ -7,7 +7,7 @@
 #SBATCH -t 0-00:30:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage4_env_%j.out
-
+cd /scratch/omidreza/assay-alpha
 source scripts/env.sh
 export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_LOGGING_LEVEL=INFO
 nvidia-smi
