@@ -1,0 +1,18 @@
+# Assay time ledger: which dates each role may read. Windows are inclusive and must not overlap.
+data_dir: /scratch/omidreza/assay-alpha/data/cn_daily
+log_dir: /scratch/omidreza/assay-alpha/outputs/ledger
+universe: csi300
+
+# Defaults for every evaluation (see assay/eval/xs_eval.py: XSConfig)
+eval:
+  horizon: 5          # 5-day return ...
+  lag: 1              # ... starting the day after the signal
+  warmup_bars: 252
+  history_days: 420
+  min_symbols: 30
+  min_times: 20
+
+windows:
+  burned: {start: "2010-01-01", end: "2020-12-31"}   # training + factor selection
+  gate:   {start: "2021-01-01", end: "2024-12-31"}   # acceptance decisions, used in slices
+  final:  {start: "2025-01-01", end: "2026-12-04"}   # touched once, at the end
