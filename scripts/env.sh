@@ -179,6 +179,7 @@ create_env() {
     python -c "import peft, accelerate, pyarrow; print(peft.__version__, accelerate.__version__, pyarrow.__version__)"
     pip freeze | grep -iE "^(peft|accelerate)==" >> configs/pins.txt    # record the exact versions
 
+    source /scratch/omidreza/assay-alpha/scripts/install_env.sh
     echo "==> Environment created successfully at $ENV_DIR"
 }
 
