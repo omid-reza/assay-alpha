@@ -3,13 +3,14 @@
 #SBATCH --account=def-yassine
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=24GB
-#SBATCH -t 0-01:30:00
+#SBATCH -t 0-02:50:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage3_%j.out
 
-# Stage 3:
+# Stage 3 (CPU only, no GPU needed):
 #   3.1-3.3 build the synthetic markets (3 barren seeds + 1 salted) from the real panel
 #   3.4     unit tests (ledger, fast engine, synthetic markets), then the check on real data
+# Measured: ~3.5 min.
 
 cd /scratch/omidreza/assay-alpha
 source scripts/env.sh

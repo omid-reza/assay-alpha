@@ -1,17 +1,30 @@
 #!/bin/bash
-#SBATCH -J stage2-inspect
+#SBATCH -J stage2
 #SBATCH --account=def-yassine
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=10GB
-#SBATCH -t 0-00:30:00
+#SBATCH --mem=16GB
+#SBATCH -t 0-02:50:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
-#SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage2_inspect_%j.out
+#SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage2_%j.out
+
+# Stage 2 (CPU only, no GPU needed):
+#   inspect  look at the raw Qlib data and the QuantEvolver DSL entry points
+#   2.4      convert the Qlib data to one parquet per stock (+ point-in-time membership, manifest)
+#   2.5      check our evaluator against QuantEvolver (parity), then a preview in Assay mode
+#   2.6      ledger + evaluator tests (synthetic data, no real data needed)
+#   2.7      end-to-end check on real data through the ledger
+# Measured: ~5 min.
 
 cd /scratch/omidreza/assay-alpha
 source scripts/env.sh
+export PYTHONPATH=/scratch/omidreza/assay-alpha/src:$PYTHONPATH
+export PYTHONUNBUFFERED=1
+
+ROOT=/scratch/omidreza/assay-alpha
+R=outputs/runs
 Q=data/raw/qlib_cn
 QE=src/third-party/QuantEvolver/quant_evolver
-mkdir -p outputs/runs
+mkdir -p "$R"
 
 {
 echo "== layout =="; ls $Q; du -sh $Q
@@ -46,4 +59,23 @@ grep -rn --include='*.py' -E "def (evaluate_expr|evaluate_expr_series)\(" $QE
 grep -n "class CrossSectionalConfig" -A 14 $QE/evaluation/cross_sectional_rankic.py
 grep -n "class LocalDataConfig" -A 10 $QE/evaluation/data.py
 grep -rn --include='*.py' -E "\"(delay|ts_delay|ref|shift|rank|cs_rank)\"" $QE/dsl | head -20
-} 2>&1 | tee outputs/runs/stage2_inspect.txt
+} 2>&1 | tee "$R/stage2_inspect.txt"
+
+{
+echo "== 2.4: convert =="
+python -m assay.data.qlib_to_parquet \
+  --qlib-dir "$ROOT/data/raw/qlib_cn" \
+  --out "$ROOT/data/cn_daily" \
+  --index csi300
+
+echo "== 2.5: parity + preview =="
+python src/stage2_parity.py --data-dir "$ROOT/data/cn_daily"
+} 2>&1 | tee "$R/stage2_convert.txt"
+
+{
+echo "== 2.6: ledger tests =="
+python -m pytest tests/test_ledger.py -q -p no:cacheprovider -o addopts=""
+
+echo "== 2.7: end-to-end check =="
+python src/stage2_check.py --config configs/ledger.yaml
+} 2>&1 | tee "$R/stage2_check.txt"
