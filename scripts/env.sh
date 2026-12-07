@@ -180,6 +180,11 @@ create_env() {
     pip freeze | grep -iE "^(peft|accelerate)==" >> configs/pins.txt    # record the exact versions
 
     source /scratch/omidreza/assay-alpha/scripts/install_env.sh
+
+    pip install packaging
+    pip install sympy
+
+
     echo "==> Environment created successfully at $ENV_DIR"
 }
 
