@@ -14,6 +14,9 @@
 #   reward  (4.3) unit tests, then score the models' formulas on the salted market through the ledger
 #   tasks   (4.4) build the task bank (11 seeds x years 2010-2020) -> outputs/tasks/task_bank.jsonl,
 #           and score every seed on every year (real + salted market), baseline before training
+#   check   (only when named in PARTS; not part of "all") can MODEL write valid DSL formulas with the
+#           training prompt and sampling? Writes outputs/runs/model_checks/<model>.json and exits with an
+#           error if fewer than MIN_VALID (default 10%) are valid, so no training is started on it
 #   grpo    (4.5/4.6) GRPO on a market: a synthetic market folder (default: salted, planted signal
 #           neg(ts_std(returns(20)))), or "real" for the real CSI300 data (training years only)
 #
@@ -88,6 +91,20 @@ echo "== 4.4b: task bank + seed baselines =="
 python -m assay.miner.tasks --out outputs/tasks/task_bank.jsonl \
     --markets real data/synth/salted_ic0.03_s1 --workers 8
 } 2>&1 | tee "$R/stage4_tasks.txt"
+fi
+
+if [[ " $PARTS " == *" check "* ]]; then
+echo "== check: can $MODEL write valid DSL formulas? (training prompt and sampling) =="
+mkdir -p outputs/runs/model_checks
+CK=outputs/runs/model_checks/$(basename "$MODEL")
+python src/stage4_hf_test.py "$MODEL" --modes seeded_ocd --hints off --groups 4 \
+    --temperature 1.0 --top-p 1.0 --top-k 0 --min-valid "${MIN_VALID:-0.10}" \
+    --check-file "$CK.json" --out "${CK}_samples.jsonl" 2>&1 | tee "$CK.txt"
+status=${PIPESTATUS[0]}
+if [ "$status" -ne 0 ]; then
+    echo "== check FAILED for $MODEL (exit $status): no training on this model"
+    exit "$status"
+fi
 fi
 
 if want grpo; then

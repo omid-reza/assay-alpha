@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from assay.miner.prompts import build_messages
+from assay.miner.prompts import build_messages, chat_text
 from assay.miner.tasks import Task, read_tasks, volatility_level_calls
 
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -144,6 +144,7 @@ class GRPOTrainer:
         lora = LoraConfig(task_type="CAUSAL_LM", r=cfg.lora_r, lora_alpha=cfg.lora_alpha,
                           lora_dropout=cfg.lora_dropout, target_modules=LORA_TARGETS)
         self.model = get_peft_model(model, lora)
+        self.device = next(self.model.parameters()).device   # inputs follow the model (GPU in training, CPU in tests)
         if cfg.gradient_checkpointing:
             self.model.enable_input_require_grads()
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -183,9 +184,9 @@ class GRPOTrainer:
     # ------------------------------------------------------------------ sampling
     def prompt_ids(self, task: Task) -> torch.Tensor:
         messages = build_messages("seeded_ocd", seed_expr=task.seed_expr, hints=False)
-        text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                                  enable_thinking=False)
-        return self.tokenizer([text], return_tensors="pt").to(self.device)["input_ids"]
+        text = chat_text(self.tokenizer, messages)
+        enc = self.tokenizer([text], return_tensors="pt", add_special_tokens=False)
+        return enc.to(self.device)["input_ids"]
 
     @torch.no_grad()
     def sample(self, prompt: torch.Tensor, n: int):

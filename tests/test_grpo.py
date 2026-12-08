@@ -28,12 +28,16 @@ class ByteTokenizer:
     eos_token_id = EOS
     pad_token_id = PAD
 
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
-        assert enable_thinking is False and not tokenize
+    seen: dict = {}
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+        assert kwargs.get("enable_thinking") is False and not tokenize
+        ByteTokenizer.seen["template"] = kwargs
         text = "".join(f"<{m['role']}>{m['content'][-300:]}" for m in messages)     # keep the test prompt short
         return text + ("<assistant>" if add_generation_prompt else "")
 
-    def __call__(self, texts, return_tensors="pt"):
+    def __call__(self, texts, return_tensors="pt", add_special_tokens=True):
+        ByteTokenizer.seen["add_special_tokens"] = add_special_tokens
         ids = [list(t.encode("utf-8")) for t in texts]
         return BatchEncoding({"input_ids": torch.tensor(ids), "attention_mask": torch.ones(len(ids), len(ids[0]),
                                                                                             dtype=torch.long)})
@@ -151,3 +155,12 @@ def test_update_raises_the_rewarded_completion(tmp_path):
     tr.train_step(1)
     change = seq_logp() - before
     assert change[0] > change[1:].max()
+
+
+def test_prompt_is_encoded_like_the_chat_template_expects(tmp_path):
+    """Fixed date for Llama templates, and no second start token (the template already has one)."""
+    cfg = GRPOConfig(out_dir=str(tmp_path), run_name="p", steps=1, gradient_checkpointing=False)
+    tr = GRPOTrainer(cfg, model=tiny_model(), tokenizer=ByteTokenizer(), scorer=fake_scorer, tasks=TASKS)
+    tr.prompt_ids(TASKS[0])
+    assert ByteTokenizer.seen["template"] == {"enable_thinking": False, "date_string": "26 Jul 2024"}
+    assert ByteTokenizer.seen["add_special_tokens"] is False
