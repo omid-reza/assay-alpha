@@ -4,7 +4,7 @@
 #SBATCH --gpus-per-node=h100:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=96GB
-#SBATCH -t 0-02:50:00
+#SBATCH -t 0-11:50:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage4_%j.out
 
