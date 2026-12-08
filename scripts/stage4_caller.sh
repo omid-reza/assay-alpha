@@ -1,37 +1,42 @@
 #!/bin/bash
-# Stage 4 caller: submits a set of GRPO runs, one Slurm job per run. Each job runs only the GRPO part
-# of scripts/stage4.sh (PARTS=grpo), so the model tests and the task bank are not redone or overwritten.
-# Run all of scripts/stage4.sh once first: it builds the task bank these runs read.
+# Stage 4 caller: the whole of stage 4 from one command, as Slurm jobs.
 #
-#   bash scripts/stage4_caller.sh                    show the plan only; nothing is submitted
-#   bash scripts/stage4_caller.sh --submit           submit it
+#   1. prep     one job with the stage-4 checks (env, model tests, reward check, task bank). Only when the
+#               task bank is missing, or with --redo-prep. The training jobs wait for it to succeed.
+#   2. grpo     one job per model x market x seed (x setting). A run that already reached --steps, or
+#               whose job is already in the queue, is skipped, so you can run the caller again to fill gaps.
+#   3. summary  a small CPU job that starts after all training jobs have ended and writes
+#               outputs/runs/stage4_summary.txt (+ _runs.csv, _groups.csv): every run in one table,
+#               mean ± sd over seeds, all compared at step --steps.
 #
-# Default plan: 4 model sizes x 2 markets (salted = planted signal, barren = no signal), seed 0, 200 steps:
-#   Qwen3-1.7B, Qwen3-4B, Qwen3-8B, Qwen3-14B  x  salted_ic0.03_s1, barren_s1
+#   bash scripts/stage4_caller.sh               show the plan only; nothing is submitted
+#   bash scripts/stage4_caller.sh --submit      submit it
+#
+# Default grid: the two models with GRPO results so far
+#   Qwen3-1.7B, Qwen3-8B
+#   x markets  salted (planted signal), barren (no signal), real (CSI300; training years only)
+#   x seeds    0 1 2, 120 steps each (the runs plateau by about step 100). The earlier 200-step seed-0
+#              runs on salted and barren count as done.
 # Options:
-#   --models "Qwen/Qwen3-8B Qwen/Qwen3-14B"     choose the models
-#   --markets "data/synth/barren_s1"            choose the markets
-#   --steps 200                                 GRPO steps per run
-#   --seeds "0 1 2"                             one run per seed (for error bars)
-#   --with-ablations                            add two variants of the main model (8B): no KL penalty,
-#                                               and advantages without dividing by the group's std
-#   --submit                                    actually submit
-#
-# Run it on a login node. Before submitting it checks that each model is fully in the Hugging Face
-# cache (compute nodes are offline), that each market folder exists and that the task bank exists,
-# and skips anything missing with the reason. Wall time is set per model from the measured speed
-# (1.7B: about 20 s per step on one H100; larger sizes scaled up) plus a safety margin.
-# Every submitted job is recorded in outputs/runs/stage4_jobs.tsv.
+#   --models "Qwen/Qwen3-8B"                  --markets "barren real"         (salted | barren | real | a folder)
+#   --seeds "0 1 2"   --steps 120             --with-ablations   (8B only: no KL penalty; Dr. GRPO advantages)
+#   --redo-prep       --no-summary            --submit
+# Run it on a login node, from anywhere. Before submitting it checks that each model is fully in the
+# Hugging Face cache (compute nodes are offline) and that each market exists. Every submitted job is
+# recorded in outputs/runs/stage4_jobs.tsv.
 
 set -uo pipefail
 ROOT=${ASSAY_ROOT:-/scratch/omidreza/assay-alpha}
+ACCOUNT=def-yassine
 cd "$ROOT" || { echo "cannot cd to $ROOT"; exit 1; }
 
-MODELS="Qwen/Qwen3-1.7B Qwen/Qwen3-4B Qwen/Qwen3-8B Qwen/Qwen3-14B"
-MARKETS="data/synth/salted_ic0.03_s1 data/synth/barren_s1"
-STEPS=200
-SEEDS="0"
+MODELS="Qwen/Qwen3-1.7B Qwen/Qwen3-8B"
+MARKETS="salted barren real"
+SEEDS="0 1 2"
+STEPS=120
 ABLATIONS=0
+REDO_PREP=0
+SUMMARY=1
 SUBMIT=0
 MAIN_MODEL="Qwen/Qwen3-8B"          # the ablations run on this model only
 
@@ -39,29 +44,38 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --models)          MODELS="$2"; shift 2 ;;
         --markets)         MARKETS="$2"; shift 2 ;;
-        --steps)           STEPS="$2"; shift 2 ;;
         --seeds)           SEEDS="$2"; shift 2 ;;
+        --steps)           STEPS="$2"; shift 2 ;;
         --with-ablations)  ABLATIONS=1; shift ;;
+        --redo-prep)       REDO_PREP=1; shift ;;
+        --no-summary)      SUMMARY=0; shift ;;
         --submit)          SUBMIT=1; shift ;;
-        -h|--help)         sed -n '2,27p' "$0"; exit 0 ;;
+        -h|--help)         sed -n '2,32p' "$0"; exit 0 ;;
         *)                 echo "unknown option: $1 (see --help)"; exit 1 ;;
     esac
 done
 
+market_path() {    # short name -> what stage4.sh takes
+    case "$1" in
+        salted) echo data/synth/salted_ic0.03_s1 ;;
+        barren) echo data/synth/barren_s1 ;;
+        *)      echo "$1" ;;                        # "real" or any folder
+    esac
+}
+market_name() { [ "$1" = real ] && echo real || basename "$1"; }
+
 # settings: "name|extra options for assay.miner.grpo"; "main" = the defaults (lr 2e-5, KL beta 0.02,
 # advantages divided by the group's std)
 SETTINGS=("main|")
-if [ "$ABLATIONS" = 1 ]; then
-    SETTINGS+=("nokl|--beta 0" "drgrpo|--scale-rewards none")
-fi
+[ "$ABLATIONS" = 1 ] && SETTINGS+=("nokl|--beta 0" "drgrpo|--scale-rewards none")
 
-# seconds per GRPO step on one H100 (1.7B measured, the rest estimated) and host memory per model
+# seconds per GRPO step on one H100 (measured: 1.7B ~20 s, 8B ~50 s; others estimated), host memory
 resources() {
     case "$1" in
-        *-1.7B) SEC_PER_STEP=25;  MEM=64GB ;;
-        *-4B)   SEC_PER_STEP=40;  MEM=64GB ;;
-        *-8B)   SEC_PER_STEP=65;  MEM=80GB ;;
-        *-14B)  SEC_PER_STEP=110; MEM=96GB ;;
+        *-1.7B) SEC_PER_STEP=20;  MEM=64GB ;;
+        *-4B)   SEC_PER_STEP=32;  MEM=64GB ;;
+        *-8B)   SEC_PER_STEP=50;  MEM=80GB ;;
+        *-14B)  SEC_PER_STEP=90;  MEM=96GB ;;
         *)      SEC_PER_STEP=120; MEM=96GB ;;
     esac
 }
@@ -72,6 +86,8 @@ walltime() {    # steps x seconds per step x 1.5 (monitoring + margin) + 1 hour,
 }
 
 source scripts/env.sh >/dev/null 2>&1
+export PYTHONPATH=$ROOT/src:${PYTHONPATH:-}
+
 model_cached() {   # 0 = config and every weight file are in the cache, 1 = missing, 2 = incomplete
     python - "$1" <<'EOF' 2>/dev/null
 import json, sys
@@ -88,55 +104,97 @@ sys.exit(0 if has("model.safetensors") else 2)
 EOF
 }
 
-if [ ! -s outputs/tasks/task_bank.jsonl ]; then
-    echo "task bank missing: run  PARTS=tasks sbatch scripts/stage4.sh  (or all of stage4.sh) first"; exit 1
-fi
+run_done() {       # model-short market-name seed setting -> 0 if a run of that kind reached STEPS
+    python - "$@" "$STEPS" <<'EOF' 2>/dev/null
+import glob, json, sys
+model, market, seed, setting, steps = sys.argv[1:6]
+for d in glob.glob(f"outputs/grpo/{model}-{market}-s{seed}-{setting}-*"):
+    try:
+        rows = [json.loads(l) for l in open(f"{d}/monitor.jsonl") if l.strip()]
+    except (OSError, json.JSONDecodeError):
+        continue
+    if max((r["step"] for r in rows if r.get("step") is not None), default=-1) >= int(steps):
+        sys.exit(0)
+sys.exit(1)
+EOF
+}
+
+QUEUED=$(command -v squeue >/dev/null && squeue -u "$USER" -h -o "%j" 2>/dev/null || true)
+in_queue() { grep -qx "$1" <<< "$QUEUED"; }
 
 STAMP=$(date +%Y%m%d-%H%M)
 JOBS_FILE=outputs/runs/stage4_jobs.tsv
-mkdir -p outputs/runs
+mkdir -p outputs/runs outputs/slurm_logs
 [ -f "$JOBS_FILE" ] || printf "submitted\tjob_id\tjob_name\tmodel\tmarket\tsetting\tseed\tsteps\ttime\trun_name\n" > "$JOBS_FILE"
+record() { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$(date '+%F %T')" "$@" >> "$JOBS_FILE"; }
 
-n_jobs=0; gpu_hours=0
-printf "\n%-6s %-34s %-16s %-24s %-7s %-5s %-11s %s\n" "" "job name" "model" "market" "setting" "seed" "wall time" "extra"
+# ------------------------------------------------------------------ 1. prep
+PREP_ID=""
+if [ "$REDO_PREP" = 1 ] || [ ! -s outputs/tasks/task_bank.jsonl ]; then
+    why=$([ "$REDO_PREP" = 1 ] && echo "--redo-prep" || echo "task bank missing")
+    if in_queue s4-prep; then
+        echo "prep: already in the queue"
+        PREP_ID=$(squeue -u "$USER" -h -n s4-prep -o "%i" | head -1)
+    elif [ "$SUBMIT" = 1 ]; then
+        PREP_ID=$(sbatch --parsable -J s4-prep --time=0-01:00:00 \
+                  "--export=ALL,PARTS=env models reward tasks" scripts/stage4.sh | cut -d';' -f1)
+        echo "prep: job $PREP_ID ($why): env, models, reward, tasks"
+        record "$PREP_ID" s4-prep - - prep - - 0-01:00:00 -
+    else
+        echo "prep: would submit ($why): env, models, reward, tasks"
+    fi
+else
+    echo "prep: done already (task bank found), skipped. Use --redo-prep to run it again."
+fi
+DEP_PREP=()
+[ -n "$PREP_ID" ] && DEP_PREP=(--dependency=afterok:"$PREP_ID")
+
+# ------------------------------------------------------------------ 2. GRPO grid
+printf "\n%-10s %-30s %-12s %-18s %-7s %-4s %-11s %s\n" "status" "job name" "model" "market" "setting" "seed" "wall time" "extra"
+GRPO_IDS=(); n_new=0; n_skip=0; gpu_hours=0
 for model in $MODELS; do
     resources "$model"
     TIME=$(walltime "$STEPS" "$SEC_PER_STEP")
     model_cached "$model"; status=$?
     if [ $status -ne 0 ]; then
         reason=$([ $status -eq 1 ] && echo "not in the HF cache" || echo "only partly downloaded")
-        echo "SKIP   $model: $reason. Download it on a login node:"
-        echo "         python -c \"from huggingface_hub import snapshot_download as d; d('$model')\""
+        echo "SKIP       $model: $reason. Download it on a login node:  HF_HUB_OFFLINE=0 hf download $model"
         continue
     fi
-    short=$(basename "$model" | sed 's/^Qwen3-//')
+    mfull=$(basename "$model"); short=${mfull#Qwen3-}
     for setting in "${SETTINGS[@]}"; do
-        name=${setting%%|*}
-        extra=${setting#*|}
+        name=${setting%%|*}; extra=${setting#*|}
         if [ "$name" != main ] && [ "$model" != "$MAIN_MODEL" ]; then continue; fi
-        for market in $MARKETS; do
-            if ! compgen -G "$market/*_1d.parquet" >/dev/null; then
-                echo "SKIP   $market: no market data there"; continue
+        for m in $MARKETS; do
+            market=$(market_path "$m"); mname=$(market_name "$market")
+            if [ "$market" != real ] && ! compgen -G "$market/*_1d.parquet" >/dev/null; then
+                echo "SKIP       $market: no market data there"; continue
             fi
-            mshort=$(basename "$market" | cut -d_ -f1)
             for seed in $SEEDS; do
-                job="s4-${short}-${mshort}-${name}-s${seed}"
-                run="$(basename "$model")-$(basename "$market")-s${seed}-${name}-${STAMP}"
+                job="s4-${short}-${mname%%_*}-${name}-s${seed}"
+                row=$(printf "%-30s %-12s %-18s %-7s %-4s %-11s %s" "$job" "$mfull" "$mname" "$name" "$seed" "$TIME" "$extra")
+                if run_done "$mfull" "$mname" "$seed" "$name"; then
+                    echo "done       $row"; n_skip=$((n_skip + 1)); continue
+                fi
+                if in_queue "$job"; then
+                    echo "queued     $row"; n_skip=$((n_skip + 1))
+                    GRPO_IDS+=("$(squeue -u "$USER" -h -n "$job" -o "%i" | head -1)")
+                    continue
+                fi
+                run="${mfull}-${mname}-s${seed}-${name}-${STAMP}"
                 # shellcheck disable=SC2086  # $extra is split into separate options on purpose
-                cmd=(sbatch --parsable --export=ALL,PARTS=grpo -J "$job" --time="$TIME" --mem="$MEM"
+                cmd=(sbatch --parsable --export=ALL,PARTS=grpo -J "$job" --time="$TIME" --mem="$MEM" "${DEP_PREP[@]}"
                      scripts/stage4.sh "$model" "$STEPS" "$market" --seed "$seed" --run-name "$run" $extra)
                 if [ "$SUBMIT" = 1 ]; then
                     jid=$("${cmd[@]}" | cut -d';' -f1)
-                    if [ -z "$jid" ]; then echo "FAILED to submit $job"; continue; fi
-                    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$(date '+%F %T')" "$jid" "$job" "$model" \
-                        "$market" "$name" "$seed" "$STEPS" "$TIME" "$run" >> "$JOBS_FILE"
-                    tag="job $jid"
+                    if [ -z "$jid" ]; then echo "FAILED     $row"; continue; fi
+                    GRPO_IDS+=("$jid")
+                    record "$jid" "$job" "$model" "$market" "$name" "$seed" "$STEPS" "$TIME" "$run"
+                    printf "%-10s %s\n" "job $jid" "$row"
                 else
-                    tag="plan"
+                    echo "plan       $row"
                 fi
-                printf "%-6s %-34s %-16s %-24s %-7s %-5s %-11s %s\n" "$tag" "$job" "$(basename "$model")" \
-                    "$(basename "$market")" "$name" "$seed" "$TIME" "$extra"
-                n_jobs=$((n_jobs + 1))
+                n_new=$((n_new + 1))
                 h=${TIME#*-}; h=${h%%:*}; d=${TIME%%-*}
                 gpu_hours=$(( gpu_hours + 10#$d * 24 + 10#$h ))
             done
@@ -144,11 +202,29 @@ for model in $MODELS; do
     done
 done
 
+# ------------------------------------------------------------------ 3. summary
 echo
-echo "$n_jobs job(s), at most $gpu_hours GPU-hours requested."
+SUMMARY_CMD="python src/stage4_summary.py --at $STEPS"
+if [ "$SUMMARY" = 1 ] && [ "${#GRPO_IDS[@]}" -gt 0 ]; then
+    dep=$(IFS=:; echo "${GRPO_IDS[*]}")
+    if [ "$SUBMIT" = 1 ]; then
+        sid=$(sbatch --parsable -J s4-summary --account="$ACCOUNT" --time=0-00:30:00 --mem=8GB --cpus-per-task=1 \
+              --chdir="$ROOT" -o "$ROOT/outputs/slurm_logs/stage4_summary_%j.out" --dependency=afterany:"$dep" \
+              --wrap "source scripts/env.sh >/dev/null 2>&1; export PYTHONPATH=$ROOT/src:\$PYTHONPATH; $SUMMARY_CMD" \
+              | cut -d';' -f1)
+        echo "summary: job $sid, starts when the ${#GRPO_IDS[@]} training job(s) have ended -> outputs/runs/stage4_summary.txt"
+        record "$sid" s4-summary - - summary - - 0-00:30:00 -
+    else
+        echo "summary: would run after the training jobs -> outputs/runs/stage4_summary.txt"
+    fi
+elif [ "$SUMMARY" = 1 ]; then
+    echo "summary: nothing to wait for. Run it now:  $SUMMARY_CMD"
+fi
+
+echo
+echo "$n_new new GRPO job(s), $n_skip skipped (done or queued); at most $gpu_hours GPU-hours requested."
 if [ "$SUBMIT" = 1 ]; then
-    echo "Submitted. Recorded in $JOBS_FILE. Watch them with:  squeue -u \$USER"
-    echo "Logs: outputs/runs/stage4_grpo_<model>-<market>-<steps>steps-job<id>.txt"
+    echo "Recorded in $JOBS_FILE. Watch:  squeue -u \$USER"
 else
     echo "Nothing submitted. Add --submit to submit this plan."
 fi

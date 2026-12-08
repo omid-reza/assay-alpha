@@ -4,7 +4,7 @@
 #SBATCH --gpus-per-node=h100:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=96GB
-#SBATCH -t 0-11:50:00
+#SBATCH -t 0-02:50:00
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage4_%j.out
 
@@ -14,14 +14,16 @@
 #   reward  (4.3) unit tests, then score the models' formulas on the salted market through the ledger
 #   tasks   (4.4) build the task bank (11 seeds x years 2010-2020) -> outputs/tasks/task_bank.jsonl,
 #           and score every seed on every year (real + salted market), baseline before training
-#   grpo    (4.5/4.6) GRPO on a market (default: salted, planted signal neg(ts_std(returns(20))))
+#   grpo    (4.5/4.6) GRPO on a market: a synthetic market folder (default: salted, planted signal
+#           neg(ts_std(returns(20)))), or "real" for the real CSI300 data (training years only)
 #
 # Usage:  sbatch scripts/stage4.sh [MODEL] [STEPS] [MARKET] [extra GRPO options...]
 #         PARTS="grpo" sbatch ...     runs only the listed parts (env models reward tasks grpo; default: all)
 # Examples:
 #   sbatch scripts/stage4.sh                         # all parts; GRPO = Qwen3-1.7B, 40 steps, salted market
 #   PARTS=grpo sbatch --time=0-08:00:00 scripts/stage4.sh Qwen/Qwen3-8B 200 data/synth/barren_s1 --seed 1
-#   bash scripts/stage4_caller.sh --submit           # many GRPO runs at once (models x markets x seeds)
+#   PARTS=grpo sbatch scripts/stage4.sh Qwen/Qwen3-8B 120 real
+#   bash scripts/stage4_caller.sh --submit           # the whole stage: prep + all GRPO runs + summary
 # Measured: ~20 min before GRPO; GRPO with Qwen3-1.7B ~20 s per step on one H100.
 # Needs the environment from scripts/stage0.sh and the synthetic markets from scripts/stage3.sh.
 
@@ -89,18 +91,20 @@ python -m assay.miner.tasks --out outputs/tasks/task_bank.jsonl \
 fi
 
 if want grpo; then
+MARKET_ARG=$MARKET; MARKET_NAME=$(basename "$MARKET")
+if [ "$MARKET" = real ]; then MARKET_ARG=""; MARKET_NAME=real; fi   # "" = the ledger's real data
 ANSWER=()
-case "$(basename "$MARKET")" in
+case "$MARKET_NAME" in
     salted*) ANSWER=(--answer-key "neg(ts_std(returns(20)))") ;;   # scored on the held-out years as a reference
 esac
-TAG=$(basename "$MODEL")-$(basename "$MARKET")-${STEPS}steps-job${SLURM_JOB_ID:-local}
+TAG=$(basename "$MODEL")-${MARKET_NAME}-${STEPS}steps-job${SLURM_JOB_ID:-local}
 {
 echo "== 4.5a: unit tests (GRPO loop on a tiny CPU model) =="
 python -m pytest tests/test_grpo.py -q -p no:cacheprovider -o addopts=""
 
 echo "== 4.5b: GRPO: $MODEL, $STEPS steps, market $MARKET ${EXTRA[*]} =="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-python -m assay.miner.grpo --model "$MODEL" --steps "$STEPS" --market "$MARKET" "${ANSWER[@]}" \
+python -m assay.miner.grpo --model "$MODEL" --steps "$STEPS" --market "$MARKET_ARG" "${ANSWER[@]}" \
     --workers $(( ${SLURM_CPUS_PER_TASK:-10} - 2 )) "${EXTRA[@]}"
 } 2>&1 | tee "$R/stage4_grpo_${TAG}.txt"
 fi
