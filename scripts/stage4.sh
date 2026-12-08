@@ -8,21 +8,31 @@
 #SBATCH --chdir=/scratch/omidreza/assay-alpha
 #SBATCH -o /scratch/omidreza/assay-alpha/outputs/slurm_logs/stage4_%j.out
 
-# Stage 4 (needs one H100: model tests and GRPO; steps 4.3-4.4 are CPU only):
+# Stage 4 (needs one H100: model tests and GRPO; parts reward and tasks are CPU only). Parts:
 #   env     package versions, GPU check, smoke test of Qwen3-1.7B
 #   models  how often Qwen3-1.7B/8B/14B write valid DSL formulas -> outputs/runs/stage4_samples.jsonl
-#   4.3     unit tests, then score the models' formulas on the salted market through the ledger
-#   4.4     build the task bank (11 seeds x years 2010-2020) -> outputs/tasks/task_bank.jsonl,
+#   reward  (4.3) unit tests, then score the models' formulas on the salted market through the ledger
+#   tasks   (4.4) build the task bank (11 seeds x years 2010-2020) -> outputs/tasks/task_bank.jsonl,
 #           and score every seed on every year (real + salted market), baseline before training
-#   4.5     GRPO on the salted market (planted signal: neg(ts_std(returns(20))))
-# Measured: ~20 min before GRPO; GRPO itself has not been timed yet.
-# GRPO default: Qwen3-1.7B, 40 steps (a debugging run of the whole loop). For the real run:
-#   sbatch --time=0-08:00:00 scripts/stage4.sh Qwen/Qwen3-8B 200
-# Needs the environment from scripts/stage0.sh and the salted market from scripts/stage3.sh.
+#   grpo    (4.5/4.6) GRPO on a market (default: salted, planted signal neg(ts_std(returns(20))))
+#
+# Usage:  sbatch scripts/stage4.sh [MODEL] [STEPS] [MARKET] [extra GRPO options...]
+#         PARTS="grpo" sbatch ...     runs only the listed parts (env models reward tasks grpo; default: all)
+# Examples:
+#   sbatch scripts/stage4.sh                         # all parts; GRPO = Qwen3-1.7B, 40 steps, salted market
+#   PARTS=grpo sbatch --time=0-08:00:00 scripts/stage4.sh Qwen/Qwen3-8B 200 data/synth/barren_s1 --seed 1
+#   bash scripts/stage4_caller.sh --submit           # many GRPO runs at once (models x markets x seeds)
+# Measured: ~20 min before GRPO; GRPO with Qwen3-1.7B ~20 s per step on one H100.
+# Needs the environment from scripts/stage0.sh and the synthetic markets from scripts/stage3.sh.
 
 MODEL=${1:-Qwen/Qwen3-1.7B}
 STEPS=${2:-40}
+MARKET=${3:-data/synth/salted_ic0.03_s1}
+EXTRA=("${@:4}")          # extra options for assay.miner.grpo, e.g. --seed 1 --run-name X --beta 0
+PARTS=${PARTS:-all}
 set --   # clear the job arguments so scripts/env.sh does not see them as its own
+
+want() { [[ " $PARTS " == *" all "* || " $PARTS " == *" $1 "* ]]; }
 
 cd /scratch/omidreza/assay-alpha
 source scripts/env.sh
@@ -33,8 +43,9 @@ export TOKENIZERS_PARALLELISM=false
 
 R=outputs/runs
 mkdir -p "$R" outputs/tasks
-TAG=$(basename "$MODEL")-${STEPS}steps
+echo "== stage 4 | parts: $PARTS | model $MODEL | steps $STEPS | market $MARKET | extra: ${EXTRA[*]:-none}"
 
+if want env; then
 echo "== env: GPU + packages + Qwen3-1.7B smoke test =="
 nvidia-smi
 python - <<'EOF'
@@ -48,11 +59,15 @@ import torch
 print("cuda:", torch.cuda.is_available(), torch.cuda.device_count(), torch.cuda.get_device_name(0))
 EOF
 python src/stage4_hf_test.py Qwen/Qwen3-1.7B
+fi
 
+if want models; then
 echo "== models: Qwen3-1.7B / 8B / 14B =="
 nvidia-smi
 python src/stage4_hf_test.py Qwen/Qwen3-1.7B Qwen/Qwen3-8B Qwen/Qwen3-14B 2>&1 | tee "$R/stage4_models.txt"
+fi
 
+if want reward; then
 {
 echo "== 4.3a: unit tests =="
 python -m pytest tests/test_ledger.py tests/test_window_eval.py tests/test_miner_prompts.py tests/test_reward.py -q -p no:cacheprovider -o addopts=""
@@ -60,7 +75,9 @@ python -m pytest tests/test_ledger.py tests/test_window_eval.py tests/test_miner
 echo "== 4.3b: score the models' formulas on the salted market =="
 python src/stage4_reward_check.py --market data/synth/salted_ic0.03_s1 --workers 8
 } 2>&1 | tee "$R/stage4_reward.txt"
+fi
 
+if want tasks; then
 {
 echo "== 4.4a: unit tests =="
 python -m pytest tests/test_tasks.py -q -p no:cacheprovider -o addopts=""
@@ -69,14 +86,21 @@ echo "== 4.4b: task bank + seed baselines =="
 python -m assay.miner.tasks --out outputs/tasks/task_bank.jsonl \
     --markets real data/synth/salted_ic0.03_s1 --workers 8
 } 2>&1 | tee "$R/stage4_tasks.txt"
+fi
 
+if want grpo; then
+ANSWER=()
+case "$(basename "$MARKET")" in
+    salted*) ANSWER=(--answer-key "neg(ts_std(returns(20)))") ;;   # scored on the held-out years as a reference
+esac
+TAG=$(basename "$MODEL")-$(basename "$MARKET")-${STEPS}steps-job${SLURM_JOB_ID:-local}
 {
 echo "== 4.5a: unit tests (GRPO loop on a tiny CPU model) =="
 python -m pytest tests/test_grpo.py -q -p no:cacheprovider -o addopts=""
 
-echo "== 4.5b: GRPO on the salted market: $MODEL, $STEPS steps =="
+echo "== 4.5b: GRPO: $MODEL, $STEPS steps, market $MARKET ${EXTRA[*]} =="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-python -m assay.miner.grpo --model "$MODEL" --steps "$STEPS" \
-    --market data/synth/salted_ic0.03_s1 --answer-key "neg(ts_std(returns(20)))" \
-    --workers $((SLURM_CPUS_PER_TASK - 2))
+python -m assay.miner.grpo --model "$MODEL" --steps "$STEPS" --market "$MARKET" "${ANSWER[@]}" \
+    --workers $(( ${SLURM_CPUS_PER_TASK:-10} - 2 )) "${EXTRA[@]}"
 } 2>&1 | tee "$R/stage4_grpo_${TAG}.txt"
+fi
