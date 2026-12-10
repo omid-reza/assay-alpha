@@ -29,16 +29,15 @@ Common mistakes (all INVALID):
 - rank(ts_std(returns(60))) and zscore(last(close(60))): write rank(last(close(60)), close(60)).
 - Unbalanced parentheses: count them before you answer."""
 
-# Fixed values passed to every chat template. Llama 3.x templates otherwise write today's date into the
-# system message ("Today Date: ..."), so the prompt would change with the day a job runs; Qwen's
-# template ignores date_string, and other templates ignore enable_thinking.
+# Fixed values passed to every chat template: Qwen3 needs enable_thinking=False. date_string is left over
+# from the Llama tests; the Qwen and Gemma templates ignore it, so it changes nothing.
 TEMPLATE_KWARGS = dict(enable_thinking=False, date_string="26 Jul 2024")
 
 
 def chat_text(tokenizer, messages: list[dict]) -> str:
-    """The chat-formatted prompt, ready for generation. It already contains the template's special tokens
-    (Llama's <|begin_of_text|>, for instance), so encode it with add_special_tokens=False: otherwise
-    Llama would get two start tokens. For Qwen this changes nothing (its tokenizer adds none)."""
+    """The chat-formatted prompt, ready for generation. Gemma's template already starts with <bos>, so
+    encode it with add_special_tokens=False: otherwise Gemma would get two start tokens. For Qwen this
+    changes nothing (its tokenizer adds none)."""
     return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **TEMPLATE_KWARGS)
 
 

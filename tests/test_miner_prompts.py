@@ -3,7 +3,7 @@ import pytest
 from quant_evolver.dsl.compiler import compile_expr
 from quant_evolver.rft.prompts import build_rft_messages
 
-from assay.miner.prompts import CTX, TYPE_HINTS, build_messages, check
+from assay.miner.prompts import CTX, TEMPLATE_KWARGS, TYPE_HINTS, build_messages, chat_text, check
 
 # Every formula TYPE_HINTS calls INVALID, and the reason check() should give.
 HINT_INVALID = {
@@ -63,6 +63,11 @@ def test_check_labels():
     assert check("<expr>corr(returns(60), log_arr(volume(60)))</expr>")[1] == "ok"
     assert check("<expr>rank(corr(returns(60), log_arr(volume(60)))))</expr>")[1] == "syntax"
     assert check("<expr>foo(close(20))</expr>")[1] == "unknown_op"
+    assert check("<expr>close(n)</expr>")[1] == "bad_window"
+    assert check("<expr>close(60.0)</expr>")[1] == "bad_window"
+    assert check("<expr>neg(x)</expr>")[1] == "unsupported"
+    assert check("<expr>ts_mean(returns(20)) ** 2</expr>")[1] == "unsupported"
+    assert check("<expr>ts_mean(x=returns(20))</expr>")[1] != "ok"
 
 
 def test_build_messages_only_appends_to_system():
@@ -74,3 +79,23 @@ def test_build_messages_only_appends_to_system():
     assert on[0]["content"].startswith(plain[0]["content"].rstrip())
     assert on[0]["content"].rstrip().endswith(TYPE_HINTS.rstrip())
     assert plain[0]["content"].find("Full type table") == -1  # the original was not modified
+
+
+class _RecordingTokenizer:
+    """Records what reaches apply_chat_template; renders role:content lines."""
+    def __init__(self, name):
+        self.name_or_path = name
+        self.seen = None
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+        self.seen = dict(messages=messages, kwargs=kwargs)
+        return "".join(f"[{m['role']}]{m['content']}" for m in messages) + "[assistant]"
+
+
+def test_chat_text_passes_messages_and_fixed_kwargs():
+    msgs = build_messages("seeded_ocd", seed_expr="neg(ts_mean(returns(20)))", hints=False)
+    for name in ("Qwen/Qwen3-4B", "google/gemma-3-4b-it"):
+        tok = _RecordingTokenizer(name)
+        text = chat_text(tok, msgs)
+        assert tok.seen["messages"] == msgs and tok.seen["kwargs"] == TEMPLATE_KWARGS
+        assert text.endswith("[assistant]")

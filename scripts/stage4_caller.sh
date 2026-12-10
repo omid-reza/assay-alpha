@@ -15,18 +15,19 @@
 #   bash scripts/stage4_caller.sh               show the plan only; nothing is submitted
 #   bash scripts/stage4_caller.sh --submit      submit it
 #
-# Default grid: two model families, each at several sizes
-#   qwen   Qwen3-1.7B, Qwen3-8B
-#   llama  Llama-3.2-1B-Instruct, Llama-3.2-3B-Instruct, Llama-3.1-8B-Instruct
+# Default grid: Qwen and Gemma, two small models each (4B at most)
+#   qwen   Qwen3-1.7B, Qwen3-4B
+#   gemma  gemma-3-1b-it (text only), gemma-3-4b-it (image+text; trained on text, LoRA on the language
+#          model only). Same release, knowledge cutoff August 2024. Gated: accept the license on huggingface.co
 #   x markets  salted (planted signal), barren (no signal), real (CSI300; training years only)
 #   x seeds    0 1 2, 120 steps each. Earlier runs that reached 120 steps count as done.
 # Options:
-#   --family qwen|llama|all (default all)     --models "meta-llama/Llama-3.2-1B-Instruct ..." (overrides --family)
+#   --family "qwen gemma" (default; or just qwen, or just gemma)   --models "Qwen/Qwen3-4B ..." (overrides --family)
 #   --markets "barren real"                   (salted | barren | real | a market folder)
-#   --seeds "0 1 2"   --steps 120             --with-ablations   (Qwen3-8B only: no KL; Dr. GRPO advantages)
+#   --seeds "0 1 2"   --steps 120             --with-ablations   (Qwen3-4B only: no KL; Dr. GRPO advantages)
 #   --min-valid 0.10  --recheck               (run the model checks again, even those already passed or failed)
 #   --redo-prep       --no-summary            --submit
-# Llama models are gated: accept the license on each model's page on huggingface.co, run
+# Gemma models are gated: accept the license on each model's page on huggingface.co, run
 # `hf auth login` once on a login node, then download them (see the SKIP lines in the plan).
 # Run the caller on a login node. Every submitted job is recorded in outputs/runs/stage4_jobs.tsv.
 
@@ -35,9 +36,9 @@ ROOT=${ASSAY_ROOT:-/scratch/omidreza/assay-alpha}
 ACCOUNT=def-yassine
 cd "$ROOT" || { echo "cannot cd to $ROOT"; exit 1; }
 
-QWEN="Qwen/Qwen3-1.7B Qwen/Qwen3-8B"
-LLAMA="meta-llama/Llama-3.2-1B-Instruct meta-llama/Llama-3.2-3B-Instruct meta-llama/Llama-3.1-8B-Instruct"
-FAMILY=all
+QWEN="Qwen/Qwen3-1.7B Qwen/Qwen3-4B"
+GEMMA="google/gemma-3-1b-it google/gemma-3-4b-it"
+FAMILY="qwen gemma"
 MODELS=""
 MARKETS="salted barren real"
 SEEDS="0 1 2"
@@ -48,7 +49,7 @@ RECHECK=0
 REDO_PREP=0
 SUMMARY=1
 SUBMIT=0
-MAIN_MODEL="Qwen/Qwen3-8B"          # the ablations run on this model only
+MAIN_MODEL="Qwen/Qwen3-4B"          # the ablations run on this model only
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -63,17 +64,19 @@ while [ $# -gt 0 ]; do
         --redo-prep)       REDO_PREP=1; shift ;;
         --no-summary)      SUMMARY=0; shift ;;
         --submit)          SUBMIT=1; shift ;;
-        -h|--help)         sed -n '2,36p' "$0"; exit 0 ;;
+        -h|--help)         sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 0 ;;
         *)                 echo "unknown option: $1 (see --help)"; exit 1 ;;
     esac
 done
 if [ -z "$MODELS" ]; then
-    case "$FAMILY" in
-        qwen)  MODELS=$QWEN ;;
-        llama) MODELS=$LLAMA ;;
-        all)   MODELS="$QWEN $LLAMA" ;;
-        *)     echo "unknown family: $FAMILY (qwen, llama or all)"; exit 1 ;;
-    esac
+    [ "$FAMILY" = all ] && FAMILY="qwen gemma"
+    for fam in ${FAMILY//,/ }; do
+        case "$fam" in
+            qwen)  MODELS="$MODELS $QWEN" ;;
+            gemma) MODELS="$MODELS $GEMMA" ;;
+            *)     echo "unknown family: $fam (qwen, gemma or all)"; exit 1 ;;
+        esac
+    done
 fi
 
 market_path() {    # short name -> what stage4.sh takes
@@ -85,11 +88,11 @@ market_path() {    # short name -> what stage4.sh takes
 }
 market_name() { [ "$1" = real ] && echo real || basename "$1"; }
 
-short_name() {     # for job names: Qwen3-1.7B -> 1.7B (as before), Llama-3.2-1B-Instruct -> llama1B
+short_name() {     # for job names: Qwen3-1.7B -> 1.7B (as before), gemma-3-4b-it -> gemma4B
     local m; m=$(basename "$1")
     case "$m" in
         Qwen3-*)  echo "${m#Qwen3-}" ;;
-        Llama-*)  echo "llama$(grep -oE '[0-9.]+B' <<< "$m" | tail -1)" ;;
+        gemma-*)  echo "gemma$(grep -oiE '[0-9.]+b' <<< "$m" | tail -1 | tr b B)" ;;
         *)        echo "$m" ;;
     esac
 }
@@ -102,11 +105,11 @@ SETTINGS=("main|")
 # seconds per GRPO step on one H100 (measured: Qwen3-1.7B ~20 s, Qwen3-8B ~50 s; others estimated
 # from their size) and host memory, by the size in the model name
 resources() {
-    case "$(basename "$1")" in
-        *-1B*|*-1.7B*)  SEC_PER_STEP=20;  MEM=64GB ;;
-        *-3B*|*-4B*)    SEC_PER_STEP=32;  MEM=64GB ;;
-        *-8B*)          SEC_PER_STEP=50;  MEM=80GB ;;
-        *-13B*|*-14B*)  SEC_PER_STEP=90;  MEM=96GB ;;
+    case "$(basename "$1" | tr 'A-Z' 'a-z')" in        # lower case: gemma-3-4b-it, Qwen3-4B
+        *-1b*|*-1.7b*)  SEC_PER_STEP=20;  MEM=64GB ;;
+        *-3b*|*-4b*)    SEC_PER_STEP=32;  MEM=64GB ;;
+        *-8b*)          SEC_PER_STEP=50;  MEM=80GB ;;
+        *-13b*|*-14b*)  SEC_PER_STEP=90;  MEM=96GB ;;
         *)              SEC_PER_STEP=120; MEM=96GB ;;
     esac
 }
@@ -197,7 +200,7 @@ for model in $MODELS; do
     model_cached "$model"; status=$?
     if [ $status -ne 0 ]; then
         reason=$([ $status -eq 1 ] && echo "not in the HF cache" || echo "only partly downloaded")
-        gated=$([[ "$model" == meta-llama/* ]] && echo " (gated: accept the license on huggingface.co and run 'hf auth login' first)")
+        gated=$([[ "$model" == google/gemma-* ]] && echo " (gated: accept the license on huggingface.co and run 'hf auth login' first)")
         echo "SKIP       $model: $reason$gated. Download it on a login node:  HF_HUB_OFFLINE=0 hf download $model"
         continue
     fi
